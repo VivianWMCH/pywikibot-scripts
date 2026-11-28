@@ -15,6 +15,7 @@
 ```
 Discord (bot client)
   ├─ Boucle de surveillance (asyncio)
+  │    ├─ Compteur d'échecs consécutifs (auto-résilience)
   │    ├─ Récupère les modifications récentes via Pywikibot
   │    ├─ Nettoie le texte (mwparserfromhell)
   │    ├─ Analyse le diff via Claude API
@@ -27,6 +28,19 @@ Discord (bot client)
   │    └─ /rc               — Dernières modifications traitées
   └─ Accueil automatique des nouveaux contributeurs
 ```
+
+## Résilience de la connexion MediaWiki
+
+Le bot gère automatiquement les pertes de session MediaWiki sans nécessiter de redémarrage manuel, grâce à un système de reconnexion à trois niveaux :
+
+| Niveau | Déclencheur | Action |
+|--------|-------------|--------|
+| **1** | Session expirée (`logged_in()` → False) | Purge des cookies + `site.login()` |
+| **2** | Échec de la tentative 1 | Reset HTTP complet + `site.login()` |
+| **3** | Échec de la tentative 2 (dernier recours) | **Recréation complète de l'objet `Site`** + `site.login()` |
+| **Auto** | ≥ 3 erreurs consécutives dans la boucle | Réinitialisation du `Site` depuis zéro (équivalent redémarrage) |
+
+> **Contexte :** Lorsqu'une session MediaWiki se corrompt en mémoire, pywikibot retourne l'erreur cryptique `does not have read permissions` / `Your session most likely timed out`. Cela n'est pas un problème de droits wiki — c'est un état interne invalide. La réinitialisation complète de l'objet `Site` règle le problème sans redémarrer le processus.
 
 ## Dépendances
 

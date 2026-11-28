@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 from urllib.parse import quote
 from functools import wraps, partial
 from typing import Optional, List
+from concurrent.futures import ThreadPoolExecutor
 
 import pywikibot
 import discord
@@ -101,66 +102,77 @@ logger = logging.getLogger("DicoAdoBot")
 
 
 # --------------------------------------------------------------------------- #
-#  Prompts (centralisés)
+#  Prompts (centralisés et factorisés)
 # --------------------------------------------------------------------------- #
-def build_manual_prompt(page_name: str, text: str) -> str:
-    return (
-        f"Tu es relecteur expert du Dico des Ados (dictionnaire 8-12 ans). "
-        f"Analyse brièvement la page « {page_name} » avec bienveillance et rigueur.\n"
-        "RÈGLES CLÉS :\n"
-        f"• Définition : vocabulaire simple, phrases courtes, BEAUCOUP d'[[interliens]], "
-        f"sans mot de la même famille que « {page_name} », plusieurs sens séparés par « # »\n"
-        f"• Exemple : phrase complète avec « {page_name} » en contexte concret, ZÉRO interlien\n"
-        f"• Synonymes/contraires : même classe grammaticale que « {page_name} », "
-        "pertinents et adaptés aux enfants\n"
-        "• Catégories : spécifiques, précises (pas trop générales)\n"
-        "• INTERDIT : vulgarités, encyclopédisme, opinions, publicité\n\n"
-        "FORMAT DE RÉPONSE (max 150 mots) :\n"
-        "OK : [1-2 points forts, une ligne]\n"
-        "À corriger : [uniquement les vrais problèmes, en puces, ou « rien »]\n"
-        "Suggestion : [une reformulation concrète si nécessaire]\n"
-        f"[Encouragement court avec « {page_name} » + émoji]\n\n"
-        "Ignore les modèles {{Media}} et {{Liens externes}}. Tutoie. Sois bref et constructif.\n\n"
-        f"{text[:2000]}..."
-    )
-
-
-def build_category_prompt(title: str) -> str:
+def get_dico_rules(word: str) -> str:
+    """Socle commun des règles strictes du Dico des Ados."""
     allowed_cats_str = ", ".join(sorted(ALLOWED_CATEGORIES))
     return (
-        f'Tu es un relecteur pour le Dico des Ados. La page "{title}" n\'a pas de catégorie.\n'
-        "Suggère 1 à 3 catégories PERTINENTES dans cette liste UNIQUEMENT :\n"
-        f"{allowed_cats_str}\n"
-        "Format: liste à puces simple sans intro."
+        "RÈGLES STRICTES DU DICO DES ADOS (8-12 ans) :\n"
+        "1. Définition (|def=) :\n"
+        "   - Commence TOUJOURS par une MINUSCULE (ne reproche JAMAIS l'absence de majuscule au début !).\n"
+        "   - Se termine TOUJOURS SANS PONCTUATION FINALE (ZÉRO point « . » à la fin d'une définition !).\n"
+        "   - Vocabulaire simple (8-12 ans), phrases courtes, BEAUCOUP d'[[interliens]] vers des mots au singulier/infinitif (ex: [[naitre|née]], [[grand]]e).\n"
+        f"   - INTERDICTION d'utiliser des mots de la même famille que « {word} » dans la définition.\n"
+        "   - Si plusieurs sens : UN SENS PAR LIGNE commençant par « # » (jamais deux « # » sur la même ligne).\n"
+        f"2. Exemple (|ex=) : phrase complète et concrète (MAJUSCULE au début, POINT à la fin) illustrant « {word} » (mis en '''gras'''). "
+        "ZÉRO [[interlien]] dans les exemples. Un exemple par ligne commençant par « # ».\n"
+        "3. Synonymes (|syn=) et Contraires (|contr=) : même classe grammaticale, mots simples "
+        "courants pour des 8-12 ans. INTERDICTION ABSOLUE de proposer des mots soutenus, rares "
+        "ou littéraires (ex: ne jamais proposer « nonobstant »).\n"
+        "4. Mots en lien (|voir=) : cette rubrique est SPÉCIALEMENT CONÇUE pour accueillir les mots "
+        f"de la même famille et dérivés de « {word} » (ex: scrupule/scrupuleusement pour scrupuleux). "
+        "C'est 100 % autorisé et recommandé dans |voir=, ne le reproche JAMAIS !\n"
+        "5. Catégories (|cat=) : sobriété obligatoire (1 à 3 catégories MAX, très spécifiques). "
+        "Réduire un grand nombre de catégories à 1-3 est une EXCELLENTE chose. "
+        f"Elles doivent provenir UNIQUEMENT de cette liste : [{allowed_cats_str}]. "
+        "INTERDICTION STRICTE d'inventer ou suggérer une catégorie hors de cette liste.\n"
+        "6. Contenu interdit : vulgarités, ton encyclopédique (Wikipédia), opinions, publicité.\n"
+        "7. Modèles : ignore {{Media}} et {{Liens externes}}."
     )
 
 
-def build_analysis_prompt(title: str, diff_text: str, edit_summary: str) -> str:
+def build_manual_prompt(page_name: str, text: str) -> str:
+    return (
+        f"Tu es relecteur expert du Dico des Ados (dictionnaire 8-12 ans).\n"
+        f"Analyse la page « {page_name} » avec bienveillance et rigueur en suivant UNIQUEMENT ces règles :\n\n"
+        f"{get_dico_rules(page_name)}\n\n"
+        "FORMAT DE RÉPONSE (max 150 mots, tutoie l'auteur) :\n"
+        "OK : [1-2 points forts, une ligne]\n"
+        "À corriger : [uniquement les vrais problèmes violant les règles ci-dessus, en puces, ou « Aucun »]\n"
+        "Suggestion : [une reformulation simple et adaptée aux 8-12 ans si nécessaire, sinon « Aucune »]\n"
+        f"[Encouragement court avec « {page_name} » + émoji]\n\n"
+        f"<contenu_page>\n{text[:2000]}\n</contenu_page>"
+    )
+
+
+def build_analysis_prompt(title: str, diff_text: str, edit_summary: str, needs_category: bool = False) -> str:
     summary_info = (
-        f"\n<résumé_modification>"
+        f"<résumé_modification>"
         f"{edit_summary if edit_summary else '(aucun résumé fourni)'}"
         f"</résumé_modification>"
     )
-    return (
-        f'Tu es relecteur expert du Dico des Ados (dictionnaire 8-12 ans). '
-        f'Analyse brièvement la nouvelle version du mot "{title}" avec bienveillance et rigueur :\n'
-        f"<diff>{diff_text}</diff>\n"
-        f"{summary_info}\n\n"
-        "Utilise un langage simple et direct. Concentre-toi sur :\n"
-        "- Suppressions massives injustifiées, insultes, spam, non-sens, article quasiment vide, "
-        "mot inexistant, publicité, contenu non francophone, définitions erronées -> marquer "
-        "comme vandalisme !\n"
-        "- Exactitude des définitions, exemples, synonymes/contraires\n"
-        "- Présence d'exemples pertinents/concrets/parlants\n"
-        "- Clarté et simplicité du vocabulaire pour les 8-12 ans\n"
-        "- Catégorie éventuelle spécifique\n"
-        "- Aspect éducatif et ludique\n\n"
-        "Sois direct et constructif. Tutoie. RÉPONDS EN 100 MOTS MAX, FORMAT STRICT :\n"
-        "- Problème/s : [Liste à puce courte ou « aucun »]\n"
-        "- Suggestion/s : <Améliorations concrètes>\n"
-        "- Risque de vandalisme : <0-100>% (plus RIEN ensuite!)"
-    )
+    cat_instruction = ""
+    if needs_category:
+        cat_instruction = (
+            "\n- Catégories : [1 à 3 catégories séparées par des virgules, choisies "
+            "STRICTEMENT dans la liste autorisée ci-dessus]"
+        )
 
+    return (
+        f'Tu es relecteur expert du Dico des Ados (dictionnaire 8-12 ans).\n'
+        f'Analyse avec bienveillance et rigueur cette modification sur le mot « {title} » :\n'
+        f"<diff>\n{diff_text}\n</diff>\n"
+        f"{summary_info}\n\n"
+        f"{get_dico_rules(title)}\n"
+        "8. Vandalisme : suppressions massives injustifiées, insultes, spam, non-sens, "
+        "article vide, mot inexistant -> augmenter fortement le risque de vandalisme.\n\n"
+        "Sois direct, bienveillant et constructif. Tutoie. Ne fais JAMAIS de reproche qui "
+        "contredit les règles ci-dessus. RÉPONDS EN 100 MOTS MAX, FORMAT STRICT :\n"
+        "- Problème/s : [Liste à puces courte des vraies erreurs ou « Aucun »]\n"
+        "- Suggestion/s : [Améliorations concrètes en mots simples 8-12 ans, ou « Aucune »]\n"
+        f"- Risque de vandalisme : <0-100>%{cat_instruction} (plus RIEN ensuite!)"
+    )
 
 # --------------------------------------------------------------------------- #
 #  Décorateur d'édition sécurisée
@@ -194,20 +206,18 @@ def safe_edit(func):
         return False
     return wrapper
 
-
 # --------------------------------------------------------------------------- #
-#  Vue Discord (bouton de révocation)
+#  Vue Discord (boutons de révocation et d'ajout de catégories)
 # --------------------------------------------------------------------------- #
-class RevertView(discord.ui.View):
+class RevertButton(discord.ui.Button):
     def __init__(self, bot, page_title: str, old_revid: int, user: str):
-        super().__init__(timeout=None)
+        super().__init__(label="Révoquer", style=discord.ButtonStyle.danger, emoji="↩️")
         self.bot = bot
         self.page_title = page_title
         self.old_revid = old_revid
         self.user_responsible = user
 
-    @discord.ui.button(label="Révoquer", style=discord.ButtonStyle.danger, emoji="↩️")
-    async def revert_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def callback(self, interaction: discord.Interaction):
         if not interaction.user.guild_permissions.manage_messages:
             await interaction.response.send_message(
                 "Vous n'avez pas la permission de révoquer.", ephemeral=True
@@ -224,11 +234,11 @@ class RevertView(discord.ui.View):
                 f"(via Discord par {interaction.user.name})",
             )
             if success:
-                button.disabled = True
-                button.label = "Révoqué"
-                button.style = discord.ButtonStyle.secondary
+                self.disabled = True
+                self.label = "Révoqué"
+                self.style = discord.ButtonStyle.secondary
                 await interaction.followup.edit_message(
-                    message_id=interaction.message.id, view=self
+                    message_id=interaction.message.id, view=self.view
                 )
                 await interaction.followup.send(
                     f"✅ La page **{self.page_title}** a été révoquée avec succès.",
@@ -238,9 +248,67 @@ class RevertView(discord.ui.View):
                 await interaction.followup.send("❌ Échec de la révocation.", ephemeral=True)
         except Exception as e:
             logger.error("Erreur lors de la révocation : %s", e)
-            await interaction.followup.send(
-                f"❌ Erreur lors de la révocation : {e}", ephemeral=True
+            await interaction.followup.send(f"❌ Erreur : {e}", ephemeral=True)
+
+
+class CategoryButton(discord.ui.Button):
+    def __init__(self, bot, page_title: str, category: str):
+        super().__init__(
+            label=f"|cat={category}"[:80],
+            style=discord.ButtonStyle.success,
+            emoji="➕",
+        )
+        self.bot = bot
+        self.page_title = page_title
+        self.category = category
+
+    async def callback(self, interaction: discord.Interaction):
+        if not interaction.user.guild_permissions.manage_messages:
+            await interaction.response.send_message(
+                "Vous n'avez pas la permission de modifier cette page.", ephemeral=True
             )
+            return
+
+        await interaction.response.defer()
+        try:
+            success = await self.bot.add_category_to_page(
+                self.page_title, self.category, interaction.user.name
+            )
+            if success:
+                # On désactive tous les boutons de catégorie une fois que l'un d'eux a été appliqué
+                for item in self.view.children:
+                    if isinstance(item, CategoryButton):
+                        item.disabled = True
+                        if item is self:
+                            item.label = f"Catégorie « {self.category} » ajoutée"
+                            item.emoji = "✅"
+                        else:
+                            item.style = discord.ButtonStyle.secondary
+
+                await interaction.followup.edit_message(
+                    message_id=interaction.message.id, view=self.view
+                )
+                await interaction.followup.send(
+                    f"✅ Catégorie **{self.category}** ajoutée sur **{self.page_title}** !",
+                    ephemeral=True,
+                )
+            else:
+                await interaction.followup.send(
+                    "❌ Impossible d'ajouter la catégorie (modèle `{{Article}}` introuvable ou déjà catégorisé).",
+                    ephemeral=True,
+                )
+        except Exception as e:
+            logger.error("Erreur ajout catégorie : %s", e)
+            await interaction.followup.send(f"❌ Erreur : {e}", ephemeral=True)
+
+
+class PatrolView(discord.ui.View):
+    def __init__(self, bot, page_title: str, old_revid: int, user: str, categories: List[str]):
+        super().__init__(timeout=None)
+        if old_revid > 0:
+            self.add_item(RevertButton(bot, page_title, old_revid, user))
+        for cat in categories[:3]:  # Max 3 boutons de catégories
+            self.add_item(CategoryButton(bot, page_title, cat))
 
 
 # --------------------------------------------------------------------------- #
@@ -254,25 +322,37 @@ class DicoAdoBot(discord.Client):
         super().__init__(intents=intents)
         self.tree = app_commands.CommandTree(self)
 
-        self.setup_site()
+        self.site = None
         self.setup_claude()
         self.setup_monitoring()
 
-        self.executor = None  # ThreadPoolExecutor par défaut
+        self.executor = ThreadPoolExecutor(max_workers=1)
         self._bot_username: Optional[str] = None
 
-        # Statistiques et historique
         self.stats_pages_scanned = 0
         self.stats_edits_made = 0
         self.last_reviews: List[str] = []
 
-    # ----- Setup ---------------------------------------------------------- #
+    async def setup_hook(self):
+        """Exécuté une seule fois après le démarrage de la boucle asyncio."""
+        await self.run_sync(self.setup_site)
+        try:
+            synced = await self.tree.sync()
+            logger.info("Synchronisé %d commandes slash.", len(synced))
+        except Exception as e:
+            logger.error("Erreur de synchronisation des commandes : %s", e)
+        self.bg_task = asyncio.create_task(self.monitor_recent_changes())
+        logger.info("Tâche de surveillance démarrée via setup_hook.")
+
+    async def on_ready(self):
+        logger.info("Bot connecté à Discord en tant que %s", self.user)
+
     def setup_site(self):
+        """Initialise la connexion MediaWiki."""
         self.site = pywikibot.Site("fr", "dicoado")
         self.robust_login()
 
     def setup_claude(self):
-        # Client asynchrone natif : plus besoin d'envelopper dans run_sync.
         self.client = anthropic.AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
 
     def setup_monitoring(self):
@@ -280,19 +360,60 @@ class DicoAdoBot(discord.Client):
         self.first_run = True
 
     # ----- Connexion ------------------------------------------------------ #
+    def _reset_http_session(self):
+        """Purge les cookies en mémoire et ferme les connexions TCP mortes."""
+        try:
+            from pywikibot.comms import http
+            http.cookie_jar.clear()
+            if hasattr(http, "session"):
+                http.session.close()
+        except Exception as e:
+            logger.debug("Erreur lors du reset de session HTTP : %s", e)
+
+    def _reinit_site(self):
+        """Recrée l'objet Site depuis zéro (équivalent à un redémarrage du bot)."""
+        logger.info("Réinitialisation complète de l'objet Site pywikibot...")
+        try:
+            self._reset_http_session()
+            # Supprimer le site du cache interne de pywikibot pour forcer une recréation
+            import pywikibot.site
+            family = "dicoado"
+            lang = "fr"
+            cache_key = (family, lang)
+            if hasattr(pywikibot.site, "_sites") and cache_key in pywikibot.site._sites:
+                del pywikibot.site._sites[cache_key]
+        except Exception as e:
+            logger.debug("Erreur nettoyage cache Site : %s", e)
+        self.site = pywikibot.Site("fr", "dicoado")
+        logger.info("Objet Site recréé.")
+
     def ensure_logged_in(self):
         """S'assure que le bot est connecté, sinon tente de se reconnecter."""
         try:
             if not self.site.logged_in():
                 logger.info("Session expirée, reconnexion...")
-                self.robust_login()
+                if not self.robust_login():
+                    raise RuntimeError("Impossible de se reconnecter à MediaWiki.")
+        except RuntimeError:
+            # Laisser remonter les erreurs de reconnexion sans relancer un 2e cycle
+            raise
         except Exception as e:
+            # Erreur inattendue lors de logged_in() : tenter une reconnexion unique
             logger.error("Erreur vérification login : %s", e)
-            self.robust_login()
+            if not self.robust_login():
+                raise RuntimeError("Impossible de se reconnecter à MediaWiki.") from e
 
     def robust_login(self, max_retries: int = 3) -> bool:
         for attempt in range(max_retries):
             try:
+                if attempt > 0:
+                    logger.info("Purge des cookies et réinitialisation de la session HTTP...")
+                    self._reset_http_session()
+                # Dernier recours : réinitialisation complète de l'objet Site
+                if attempt == max_retries - 1:
+                    logger.info("Dernière tentative : réinitialisation complète du Site...")
+                    self._reinit_site()
+
                 self.site.login()
                 if self.site.logged_in():
                     self._bot_username = self.site.username()
@@ -301,17 +422,11 @@ class DicoAdoBot(discord.Client):
             except Exception as e:
                 logger.error("Tentative de connexion %d/%d échouée : %s",
                              attempt + 1, max_retries, e)
+                self._reset_http_session()
                 if attempt < max_retries - 1:
-                    time.sleep(5)
+                    time.sleep(10)
         logger.warning("⚠️ Échec de connexion après plusieurs tentatives")
         return False
-
-    async def setup_hook(self):
-        """Appelé par discord.py après l'init du client, avant la connexion.
-        C'est l'endroit recommandé pour lancer les tâches de fond."""
-        self.bg_task = asyncio.create_task(self.monitor_recent_changes())
-        logger.info("Tâche de surveillance démarrée via setup_hook.")
-
 
     # ----- Helpers async -------------------------------------------------- #
     async def run_sync(self, func, *args, **kwargs):
@@ -437,6 +552,27 @@ class DicoAdoBot(discord.Client):
             self.stats_edits_made += 1
         return bool(result)
 
+    async def add_category_to_page(self, page_title: str, category: str, discord_user: str) -> bool:
+        """Injecte |cat=<category> dans le modèle {{Article}} de la page."""
+        text = await self.get_page_text(page_title)
+        if not text:
+            return False
+
+        wikicode = mwparserfromhell.parse(text)
+        modified = False
+        for template in wikicode.filter_templates():
+            if template.name.matches("Article"):
+                if not template.has("cat") or not template.get("cat").value.strip():
+                    template.add("cat", category)
+                    modified = True
+                break
+
+        if not modified:
+            return False
+
+        summary = f"Ajout de la catégorie « {category} » (via Discord par {discord_user})"
+        return await self.save_page(page_title, str(wikicode), summary)
+
     # ----- Traitement de texte ------------------------------------------- #
     def replace_apostrophes(self, text: str) -> str:
         return re.sub(r"(?<!')'(?!')", "’", text)
@@ -484,12 +620,11 @@ class DicoAdoBot(discord.Client):
                     if "|" not in link_content and link_content:
                         link_content = link_content[0].lower() + link_content[1:]
                         d = f"[[{link_content}]]{d[end_link + 2:]}"
-                    else:
-                        rest = d[end_link + 2:]
-                        for idx, char in enumerate(rest):
-                            if char.isalpha():
-                                d = d[:end_link + 2 + idx] + char.lower() + rest[idx + 1:]
-                                break
+                    elif "|" in link_content:
+                        target, label = link_content.split("|", 1)
+                        if label:
+                            label = label[0].lower() + label[1:]
+                        d = f"[[{target}|{label}]]{d[end_link + 2:]}"
                 else:
                     for idx, char in enumerate(d):
                         if char.isalpha():
@@ -540,14 +675,15 @@ class DicoAdoBot(discord.Client):
             for i, tmpl in enumerate(templates):
                 ex = ex.replace(f"__TEMPLATE_{i}__", tmpl)
 
-            # Mise en gras du lemme
+            # Suppression automatique des [[interliens]] (interdits dans les exemples)
+            ex = re.sub(r"\[\[(?:[^|\]]*\|)?([^\]]+)\]\]", r"\1", ex)
+
+            # Mise en gras du lemme (mot entier uniquement)
             if page_title and not re.search(r"'''.*?'''", ex):
                 lemma = self.get_lemma(page_title)
                 if lemma:
-                    match_lemma = re.search(rf"{re.escape(lemma)}s?", ex, re.IGNORECASE)
-                    if match_lemma:
-                        found_word = match_lemma.group(0)
-                        ex = ex.replace(found_word, f"'''{found_word}'''")
+                    pattern = rf"(?<!\w)({re.escape(lemma)}s?)(?!\w)"
+                    ex = re.sub(pattern, r"'''\1'''", ex, count=1, flags=re.IGNORECASE)
 
             cleaned.append(f"{hashes}{spaces}{ex}")
         return "\n".join(cleaned)
@@ -582,43 +718,62 @@ class DicoAdoBot(discord.Client):
             logger.error("Erreur fatale dans run_bot() : %s", e)
             raise
 
-    async def on_ready(self):
-        logger.info("Bot connecté à Discord en tant que %s", self.user)
-        try:
-            synced = await self.tree.sync()
-            logger.info("Synchronisé %d commandes slash.", len(synced))
-        except Exception as e:
-            logger.error("Erreur de synchronisation des commandes : %s", e)
-
     async def monitor_recent_changes(self):
         await self.wait_until_ready()
+        consecutive_failures = 0
         while True:
             try:
-                await self.run_sync(self.ensure_logged_in)
                 await self.check_recent_changes()
+                consecutive_failures = 0
                 interval = INITIAL_INTERVAL if self.first_run else CHECK_INTERVAL
                 self.first_run = False
                 await asyncio.sleep(interval)
             except Exception as e:
-                logger.error("Erreur dans la boucle principale : %s", e)
+                consecutive_failures += 1
+                logger.error("Erreur dans la boucle principale (échec n°%d) : %s",
+                             consecutive_failures, e)
                 logger.error(traceback.format_exc())
+                # Après 3 échecs consécutifs → réinitialisation complète du Site
+                if consecutive_failures >= 3:
+                    logger.warning("🔄 %d échecs consécutifs — réinitialisation complète du Site...",
+                                   consecutive_failures)
+                    try:
+                        await self.run_sync(self._reinit_site)
+                        await self.run_sync(self.site.login)
+                        logger.info("✅ Réinitialisation réussie.")
+                        consecutive_failures = 0
+                    except Exception as reinit_err:
+                        logger.error("❌ Réinitialisation échouée : %s", reinit_err)
                 await asyncio.sleep(ERROR_BACKOFF)
 
     async def check_recent_changes(self):
         now = datetime.now(tz=timezone.utc)
         logger.info("[%s] Vérification des modifications...", now.strftime("%H:%M:%S"))
-        try:
-            changes = await self.run_sync(self._get_recent_changes_sync, self.last_check, now)
-            if not changes:
-                logger.info("Aucune modification récente.")
-
-            for change in changes:
-                await self.process_change(change)
-
-            # Mis à jour uniquement après traitement complet réussi.
+        changes = await self.run_sync(self._get_recent_changes_sync, self.last_check, now)
+        if not changes:
+            logger.info("Aucune modification récente.")
             self.last_check = now
-        except Exception:
-            logger.error("Erreur dans check_recent_changes : %s", traceback.format_exc())
+            return
+
+        # Regroupement par titre pour éviter d'analyser 5 fois la même page
+        grouped_changes = {}
+        for change in changes:
+            title = change.get("title")
+            if not title or change.get("logtype") == "delete":
+                continue
+            if title not in grouped_changes:
+                grouped_changes[title] = change
+            else:
+                # On conserve le tout premier old_revid pour avoir le diff complet,
+                # mais on met à jour l'utilisateur et le résumé avec la dernière édition
+                first_old_revid = grouped_changes[title].get("old_revid", 0)
+                grouped_changes[title] = change
+                grouped_changes[title]["old_revid"] = first_old_revid
+
+        for change in grouped_changes.values():
+            await self.process_change(change)
+
+        self.last_check = now
 
     async def process_change(self, change: dict):
         title = change.get("title") if change else None
@@ -672,19 +827,17 @@ class DicoAdoBot(discord.Client):
                     logger.info("Page %s nettoyée", title)
                     current_text = cleaned_text
 
-            # 3. Catégories
-            suggested_categories: List[str] = []
-            if "|cat=" not in current_text and change.get("ns") == 0:
-                suggested_categories = await self.get_category_suggestions(title, current_text)
+            # 3. Vérification de la présence d'une catégorie
+            needs_category = ("|cat=" not in current_text and change.get("ns") == 0)
 
-            # 4. Analyse IA
+            # 4. Analyse IA (2-en-1 : analyse + suggestion de catégories)
             old_revid = change.get("old_revid", 0)
             old_text = ""
             if old_revid > 0:
                 old_text = await self.run_sync(self._get_old_version_sync, title, old_revid)
 
             await self.analyze_and_report(
-                title, old_text, current_text, user, old_revid, suggested_categories, comment
+                title, old_text, current_text, user, old_revid, needs_category, comment
             )
         except Exception as e:
             logger.error("Erreur lors du traitement de %s : %s", title, e)
@@ -725,25 +878,8 @@ class DicoAdoBot(discord.Client):
             logger.error("Erreur dans process_page(%s) : %s", page_name, e)
             await self.send_discord_message(f"❌ Erreur : {e}")
 
-    async def get_category_suggestions(self, title: str, text: str) -> List[str]:
-        try:
-            content = await self._call_claude(
-                max_tokens=150,
-                messages=[{"role": "user", "content": build_category_prompt(title)}],
-            )
-            if not content:
-                return []
-            return [
-                line.strip().replace("- ", "").replace("* ", "")
-                for line in content.split("\n")
-                if line.strip().startswith(("-", "*"))
-            ]
-        except Exception as e:
-            logger.error("Erreur suggestions de catégories pour %s : %s", title, e)
-            return []
-
     async def analyze_and_report(self, title: str, old_text: str, new_text: str,
-                                 user: str, old_revid: int, categories: List[str],
+                                 user: str, old_revid: int, needs_category: bool = False,
                                  edit_summary: str = ""):
         self.last_reviews.append(
             f"[{datetime.now().strftime('%H:%M')}] **{title}** (par {user})"
@@ -761,12 +897,24 @@ class DicoAdoBot(discord.Client):
                 max_tokens=600,
                 messages=[{
                     "role": "user",
-                    "content": build_analysis_prompt(title, diff_text, edit_summary),
+                    "content": build_analysis_prompt(title, diff_text, edit_summary, needs_category),
                 }],
             )
             if not analysis:
                 logger.warning("Réponse d'analyse vide pour %s", title)
                 return
+
+            # Extraction blindée des catégories (ignore gras, crochets, points finaux)
+            categories: List[str] = []
+            if needs_category:
+                cat_match = re.search(r"-\s*\**Catégories?\**\s*:\s*(.+)", analysis, re.IGNORECASE)
+                if cat_match:
+                    raw_cats = [
+                        c.strip().strip("[]*.").strip().lower()
+                        for c in cat_match.group(1).split(",")
+                    ]
+                    categories = [c for c in raw_cats if c in ALLOWED_CATEGORIES]
+                    analysis = re.sub(r"\n?-\s*\**Catégories?\**\s*:\s*.+", "", analysis, flags=re.IGNORECASE).strip()
 
             encoded_title = quote(title.replace(" ", "_"))
             summary_display = (
@@ -779,7 +927,7 @@ class DicoAdoBot(discord.Client):
                 f"par {user}{summary_display}\n\n{analysis}"
             )
             if categories:
-                msg += "\n\n**💡 Catégories suggérées** :\n" + "\n".join(
+                msg += "\n\n**💡 Catégories suggérées** (clique pour ajouter) :\n" + "\n".join(
                     f"- `|cat={c}`" for c in categories
                 )
 
@@ -788,18 +936,17 @@ class DicoAdoBot(discord.Client):
                 logger.error("Salon Discord introuvable (ID %s)", DISCORD_CHANNEL_ID)
                 return
 
-            # Tronquer le message si nécessaire (limite Discord)
             if len(msg) > DISCORD_MAX_MSG_LENGTH:
                 msg = msg[:DISCORD_MAX_MSG_LENGTH - 4] + " …"
 
-            # N'afficher le bouton Révoquer que si une révision antérieure existe
-            if old_revid > 0:
-                view = RevertView(self, title, old_revid, user)
+            # Création de la vue dynamique (Révoquer + Catégories)
+            view = PatrolView(self, title, old_revid, user, categories)
+            if view.children:
                 await channel.send(msg, view=view)
             else:
                 await channel.send(msg)
 
-            match = re.search(r"Risque de vandalisme\s*:\s*(\d+)%", analysis)
+            match = re.search(r"Risque de vandalisme\s*:\s*[^\d\n]*(\d{1,3})\s*%", analysis, re.IGNORECASE)
             if match and int(match.group(1)) >= VANDALISM_THRESHOLD:
                 await channel.send(
                     f"<@&{VANDALISM_ROLE_ID}> ⚠️ **Vandalisme probable** sur [[{title}]] !"
