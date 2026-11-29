@@ -67,6 +67,7 @@ CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-4-6")
 INITIAL_INTERVAL = 60
 CHECK_INTERVAL = 300
 ERROR_BACKOFF = 300
+MAX_ERROR_BACKOFF = 3600
 VANDALISM_THRESHOLD = 50
 DISCORD_MAX_MSG_LENGTH = 2000
 CLAUDE_TIMEOUT = 60  # Timeout en secondes pour les appels à l'API Claude
@@ -373,19 +374,23 @@ class DicoAdoBot(discord.Client):
     def _reinit_site(self):
         """Recrée l'objet Site depuis zéro (équivalent à un redémarrage du bot)."""
         logger.info("Réinitialisation complète de l'objet Site pywikibot...")
+        old_site = self.site
         try:
             self._reset_http_session()
-            # Supprimer le site du cache interne de pywikibot pour forcer une recréation
-            import pywikibot.site
-            family = "dicoado"
-            lang = "fr"
-            cache_key = (family, lang)
-            if hasattr(pywikibot.site, "_sites") and cache_key in pywikibot.site._sites:
-                del pywikibot.site._sites[cache_key]
+            # Le cache de pywikibot est le dict module-level ``pywikibot._sites``
+            # avec des clés du type 'APISite:dicoado:fr:Patrouille-IA'.
+            # (``pywikibot.site._sites`` n'existe pas : l'ancien code ne
+            # supprimait rien et Site() renvoyait toujours le même objet.)
+            cache = getattr(pywikibot, "_sites", {})
+            for key in [k for k in cache if ":dicoado:fr:" in k]:
+                del cache[key]
         except Exception as e:
-            logger.debug("Erreur nettoyage cache Site : %s", e)
+            logger.warning("Erreur nettoyage cache Site : %s", e)
         self.site = pywikibot.Site("fr", "dicoado")
-        logger.info("Objet Site recréé.")
+        if self.site is old_site:
+            logger.warning("Site() a renvoyé l'objet en cache : réinitialisation inefficace.")
+        else:
+            logger.info("Objet Site recréé.")
 
     def ensure_logged_in(self):
         """S'assure que le bot est connecté, sinon tente de se reconnecter."""
@@ -721,10 +726,14 @@ class DicoAdoBot(discord.Client):
     async def monitor_recent_changes(self):
         await self.wait_until_ready()
         consecutive_failures = 0
+        alert_sent = False
         while True:
             try:
                 await self.check_recent_changes()
+                if alert_sent:
+                    await self._safe_discord("✅ Connexion MediaWiki rétablie, surveillance reprise.")
                 consecutive_failures = 0
+                alert_sent = False
                 interval = INITIAL_INTERVAL if self.first_run else CHECK_INTERVAL
                 self.first_run = False
                 await asyncio.sleep(interval)
@@ -733,18 +742,25 @@ class DicoAdoBot(discord.Client):
                 logger.error("Erreur dans la boucle principale (échec n°%d) : %s",
                              consecutive_failures, e)
                 logger.error(traceback.format_exc())
-                # Après 3 échecs consécutifs → réinitialisation complète du Site
-                if consecutive_failures >= 3:
-                    logger.warning("🔄 %d échecs consécutifs — réinitialisation complète du Site...",
-                                   consecutive_failures)
-                    try:
-                        await self.run_sync(self._reinit_site)
-                        await self.run_sync(self.site.login)
-                        logger.info("✅ Réinitialisation réussie.")
-                        consecutive_failures = 0
-                    except Exception as reinit_err:
-                        logger.error("❌ Réinitialisation échouée : %s", reinit_err)
-                await asyncio.sleep(ERROR_BACKOFF)
+                # robust_login() fait déjà purge cookies + recréation du Site :
+                # inutile de refaire un login ici (ça doublait les tentatives et
+                # risquait de déclencher le throttle de connexion de MediaWiki).
+                if consecutive_failures == 3 and not alert_sent:
+                    alert_sent = True
+                    await self._safe_discord(
+                        "⚠️ Patrouille-IA n'arrive plus à se connecter à DicoAdo "
+                        f"({consecutive_failures} échecs). Dernière erreur : {e}"
+                    )
+                # Attente exponentielle : 5, 10, 20, 40 min… plafonnée à 1 h
+                backoff = min(ERROR_BACKOFF * 2 ** (consecutive_failures - 1), MAX_ERROR_BACKOFF)
+                logger.info("Nouvel essai dans %d min.", backoff // 60)
+                await asyncio.sleep(backoff)
+
+    async def _safe_discord(self, message: str):
+        try:
+            await self.send_discord_message(message)
+        except Exception as e:
+            logger.error("Échec d'envoi Discord : %s", e)
 
     async def check_recent_changes(self):
         now = datetime.now(tz=timezone.utc)
